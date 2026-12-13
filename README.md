@@ -1,1 +1,64 @@
 # chatroom
+
+A tiny chat server in C.
+Whatever one person types shows up for everyone else.
+
+I am working on this project to apply myself in network programming.
+This project is inspired by the project `pollserver.c` from the book I read:
+[Beej's Guide to Network Programming](https://beej.us/guide/bgnet/), with a few small changes
+(listed below). I'll be building on it from here to turn it into my own encrypted group chat.
+
+## Install
+
+You need a C compiler and `make`. Linux or macOS both work.
+
+```sh
+git clone https://github.com/zmichaelarman/chatroom
+cd chatroom
+make
+```
+
+The Makefile uses `gcc-16`. to use a different compiler, edit the Makefile or do this:
+
+```sh
+make CC=gcc     # or CC=clang
+```
+
+`make clean` to delete exec 
+
+## Try it yourself
+
+Open four terminals: one for the server and three for "users".
+
+1. Terminal 1: `./chatd`
+2. Terminals 2 to 4: `nc localhost 9034`
+3. Type something in one of them. It pops up in the other two, but not in your own.
+4. Hit Ctrl-C in one of the clients. The server says it hung up, and everyone else keeps
+   chatting.
+
+`telnet localhost 9034` also works, but macOS doesn't ship telnet anymore
+(`brew install telnet` if you want it).
+
+## Improvements
+
+- **`sendall()` instead of `send()`:** when the network is busy, part of a message could get
+  dropped, so the server now keeps sending until the whole message gets through.
+- **Checks on `malloc`, `realloc` and `setsockopt`:** if the computer refuses one of these
+  requests, the server now says what went wrong and stops, instead of crashing or bugging.
+- **`freeaddrinfo()` moved up:** if the server can't start, it now still cleans up after itself,
+  instead of only cleaning up when everything goes well.
+- **`static` functions:** I'll be adding a lot more code across several files, so keeping each
+  function private to its own file keeps things tidy and stops the files from getting mixed up.
+
+## Known limitations
+
+It's a starting point, so it's rough around the edges:
+
+- Everything is plain text. Nothing is encrypted.
+- Long messages can arrive in chunks.
+- One slow client can hold everyone up.
+- It all runs on a single thread.
+- IPv4 only.
+- If someone drops out at just the wrong moment, the server can crash.
+
+The plan is to fix these as the project grows.
