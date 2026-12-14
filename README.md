@@ -37,7 +37,8 @@ Open four terminals: one for the server and three for "users".
    chatting.
 
 You can also test this with another machine on the same WiFi by doing: `nc <server host IP> 9034`
-to get the server host IP, type this command on the machine hosting the server: `ipconfig getifaddr en0`
+
+To get the server host IP, type this command on the machine hosting the server: `ipconfig getifaddr en0`
 
 `telnet localhost 9034` also works, but macOS doesn't ship telnet anymore
 (`brew install telnet` if you want it).
