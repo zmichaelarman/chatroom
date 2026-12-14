@@ -14,6 +14,7 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <poll.h>
+#include <signal.h>
 
 #define PORT "9034"
 
@@ -220,6 +221,12 @@ static void process_connections(int listener, int *fd_count, int *fd_size, struc
 // set up the listener, then handle events forever
 int main(void) {
 	int listener;
+
+	// changed to ignore SIGPIPE because sending to a client that just hung up would kill the server
+	if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+		perror("signal");
+		exit(1);
+	}
 
 	// start with room for 5 sockets; add_to_pfds() grows the array as needed
 	int fd_size = 5;
