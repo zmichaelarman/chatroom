@@ -1,6 +1,6 @@
 # chatroom
 
-A tiny chat server in C.
+A small chat server in C.
 Whatever one person types shows up for everyone else.
 
 I am working on this project to apply myself in network programming.
@@ -36,6 +36,9 @@ Open four terminals: one for the server and three for "users".
 4. Hit Ctrl-C in one of the clients. The server says it hung up, and everyone else keeps
    chatting.
 
+You can also test this with another machine on the same WiFi by doing: `nc <server host IP> 9034`
+to get the server host IP, type this command on the machine hosting the server: `ipconfig getifaddr en0`
+
 `telnet localhost 9034` also works, but macOS doesn't ship telnet anymore
 (`brew install telnet` if you want it).
 
@@ -52,8 +55,6 @@ Open four terminals: one for the server and three for "users".
 
 ## Known limitations
 
-It's a starting point, so it's rough around the edges:
-
 - Everything is plain text. Nothing is encrypted.
 - Long messages can arrive in chunks.
 - One slow client can hold everyone up.
@@ -61,4 +62,4 @@ It's a starting point, so it's rough around the edges:
 - IPv4 only.
 - If someone drops out at just the wrong moment, the server can crash.
 
-The plan is to fix these as the project grows.
+I plan to fix these as the project grows.
