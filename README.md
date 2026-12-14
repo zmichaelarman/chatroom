@@ -1,5 +1,7 @@
 # chatroom
 
+*currently the server is NOT encrypted but I should be finished doing so very soon*
+
 A small chat server in C.
 Whatever one person types shows up for everyone else.
 
