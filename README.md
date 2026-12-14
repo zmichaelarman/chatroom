@@ -55,6 +55,8 @@ To get the server host IP, type this command on the machine hosting the server: 
   instead of only cleaning up when everything goes well.
 - **`static` functions:** I'll be adding a lot more code across several files, so keeping each
   function private to its own file keeps things tidy and stops the files from getting mixed up.
+- **Ignoring `SIGPIPE`:** if someone disconnects right as a message is being sent to them, the
+  server now notes it and keeps going instead of crashing.
 
 ## Known limitations
 
@@ -63,6 +65,6 @@ To get the server host IP, type this command on the machine hosting the server: 
 - One slow client can hold everyone up.
 - It all runs on a single thread.
 - IPv4 only.
-- If someone drops out at just the wrong moment, the server can crash.
+- ~~If someone drops out at just the wrong moment, the server can crash.~~
 
 I plan to fix these as the project grows.
