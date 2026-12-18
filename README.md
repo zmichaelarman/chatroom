@@ -47,8 +47,10 @@ To get the server host IP, type this command on the machine hosting the server: 
 
 ## Improvements
 
-- **`sendall()` instead of `send()`:** when the network is busy, part of a message could get
-  dropped, so the server now keeps sending until the whole message gets through.
+- ~~**`sendall()` instead of `send()`:** when the network is busy, part of a message could get
+  dropped, so the server now keeps sending until the whole message gets through.~~
+  - Not needed anymore: the queue for each person (below) holds onto any part of a message that
+    hasn't gone out yet, so nothing gets cut off.
 - **Checks on `malloc`, `realloc` and `setsockopt`:** if the computer refuses one of these
   requests, the server now says what went wrong and stops, instead of crashing or bugging.
 - **`freeaddrinfo()` moved up:** if the server can't start, it now still cleans up after itself,
