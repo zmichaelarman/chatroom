@@ -15,8 +15,16 @@
 #include <netdb.h>
 #include <poll.h>
 #include <signal.h>
+#include <errno.h>
+#include <fcntl.h>
 
 #define PORT "9034"
+
+// bytes still waiting to be sent to one client; clients[i] goes with pfds[i]
+struct client {
+	char *out;
+	size_t out_len;
+};
 
 // changed all functions except main to static because they are only used in this file
 
@@ -98,14 +106,16 @@ static int get_listener_socket(void) {
 	return listener;
 }
 
-// add a socket to the poll array, doubling the array when it is full
-static void add_to_pfds(struct pollfd **pfds, int newfd, int *fd_count, int *fd_size) {
+// add a client to the poll and client arrays, doubling both when they are full
+static void add_client(struct pollfd **pfds, struct client **clients, int newfd, int *fd_count,
+                       int *fd_size) {
 	if (*fd_count == *fd_size) {
 		*fd_size *= 2;
 		*pfds = realloc(*pfds, sizeof(**pfds) * (*fd_size));
+		*clients = realloc(*clients, sizeof(**clients) * (*fd_size));
 		// changed to exit if realloc() fails because a null pointer would crash the server
 		// losing the old array on failure is fine because we exit
-		if (*pfds == NULL) {
+		if (*pfds == NULL || *clients == NULL) {
 			perror("realloc");
 			exit(1);
 		}
@@ -115,19 +125,27 @@ static void add_to_pfds(struct pollfd **pfds, int newfd, int *fd_count, int *fd_
 	(*pfds)[*fd_count].events = POLLIN; // report when there is data to read
 	(*pfds)[*fd_count].revents = 0;
 
+	(*clients)[*fd_count].out = NULL;
+	(*clients)[*fd_count].out_len = 0;
+
 	(*fd_count)++;
 }
 
-// remove the socket at index i from the poll array
-static void del_from_pfds(struct pollfd pfds[], int i, int *fd_count) {
+// close the client at index i and remove it from both arrays
+static void remove_client(struct pollfd pfds[], struct client clients[], int i, int *fd_count) {
+	close(pfds[i].fd);
+	free(clients[i].out);
+
 	// overwrite it with the last entry because order does not matter
 	pfds[i] = pfds[*fd_count - 1];
+	clients[i] = clients[*fd_count - 1];
 
 	(*fd_count)--;
 }
 
-// accept a new client and add it to the poll array
-static void handle_new_connection(int listener, int *fd_count, int *fd_size, struct pollfd **pfds) {
+// accept a new client and add it to the poll and client arrays
+static void handle_new_connection(int listener, int *fd_count, int *fd_size, struct pollfd **pfds,
+                                  struct client **clients) {
 	struct sockaddr_storage remoteaddr; // big enough for an ipv4 or ipv6 address
 	socklen_t addrlen;
 	int newfd;
@@ -138,41 +156,72 @@ static void handle_new_connection(int listener, int *fd_count, int *fd_size, str
 
 	if (newfd == -1) {
 		perror("accept");
-	} else {
-		add_to_pfds(pfds, newfd, fd_count, fd_size);
-
-		printf("chatd: new connection from %s on socket %d\n",
-		       inet_ntop2(&remoteaddr, remote_ip, sizeof remote_ip), newfd);
+		return;
 	}
+
+	// non-blocking so a client that stops reading can never make the server wait
+	if (fcntl(newfd, F_SETFL, O_NONBLOCK) == -1) {
+		perror("fcntl");
+		close(newfd);
+		return;
+	}
+
+	add_client(pfds, clients, newfd, fd_count, fd_size);
+
+	printf("chatd: new connection from %s on socket %d\n",
+	       inet_ntop2(&remoteaddr, remote_ip, sizeof remote_ip), newfd);
 }
 
-// keep calling send() until the whole buffer is sent
-static int sendall(int s, char *buf, int *len) {
-	int total = 0; // bytes sent so far
-	int bytesleft = *len;
-	int n;
+// add bytes to a client's queue and ask poll() to report when the socket can take them
+static void queue_output(struct pollfd *pfd, struct client *c, const char *buf, size_t len) {
+	char *out = realloc(c->out, c->out_len + len);
+	if (out == NULL) {
+		perror("realloc");
+		exit(1);
+	}
 
-	while (total < *len) {
-		n = send(s, buf + total, bytesleft, 0);
-		if (n == -1) {
-			break;
+	memcpy(out + c->out_len, buf, len);
+	c->out = out;
+	c->out_len += len;
+
+	pfd->events = POLLIN | POLLOUT;
+}
+
+// send as much queued data as the socket will take; return -1 if the client should be closed
+static int send_output(struct pollfd *pfd, struct client *c) {
+	ssize_t n = send(pfd->fd, c->out, c->out_len, 0);
+
+	if (n == -1) {
+		if (errno == EAGAIN) {
+			return 0; // the socket is full again, so wait for the next POLLOUT
 		}
-		total += n;
-		bytesleft -= n;
+		perror("send");
+		return -1;
 	}
 
-	*len = total; // tell the caller how many bytes were sent
+	// drop the sent bytes by moving the rest to the front
+	memmove(c->out, c->out + n, c->out_len - n);
+	c->out_len -= n;
 
-	return n == -1 ? -1 : 0; // -1 on failure, 0 on success
+	// stop asking for POLLOUT once empty, or poll() would return right away forever
+	if (c->out_len == 0) {
+		pfd->events = POLLIN;
+	}
+
+	return 0;
 }
 
-// read from a client and send it to everyone else, or close it if it hung up
-static void handle_client_data(int listener, int *fd_count, struct pollfd *pfds, int *pfd_i) {
+// read from a client and queue it for everyone else; return -1 if the client should be closed
+static int handle_client_data(int listener, int fd_count, struct pollfd pfds[],
+                              struct client clients[], int i) {
 	char buf[256];
+	int sender_fd = pfds[i].fd;
 
-	int nbytes = recv(pfds[*pfd_i].fd, buf, sizeof buf, 0);
+	int nbytes = recv(sender_fd, buf, sizeof buf, 0);
 
-	int sender_fd = pfds[*pfd_i].fd;
+	if (nbytes == -1 && errno == EAGAIN) {
+		return 0; // nothing to read after all, which is fine on a non-blocking socket
+	}
 
 	if (nbytes <= 0) { // error or the client closed the connection
 		if (nbytes == 0) {
@@ -180,40 +229,46 @@ static void handle_client_data(int listener, int *fd_count, struct pollfd *pfds,
 		} else {
 			perror("recv");
 		}
+		return -1;
+	}
 
-		close(pfds[*pfd_i].fd);
+	printf("chatd: recv from fd %d: %.*s", sender_fd, nbytes, buf);
 
-		del_from_pfds(pfds, *pfd_i, fd_count);
-
-		// step back so the loop checks the entry that was moved into this slot
-		(*pfd_i)--;
-
-	} else {
-		printf("chatd: recv from fd %d: %.*s", sender_fd, nbytes, buf);
-		// send to every socket except the listener and the sender
-		for (int j = 0; j < *fd_count; j++) {
-			int dest_fd = pfds[j].fd;
-
-			if (dest_fd != listener && dest_fd != sender_fd) {
-				// changed to sendall() because send() can send only part of the message
-				int len = nbytes; // copy because sendall() overwrites len with the bytes sent
-				if (sendall(dest_fd, buf, &len) == -1) {
-					perror("send");
-				}
-			}
+	// queue for every socket except the listener and the sender
+	for (int j = 0; j < fd_count; j++) {
+		if (pfds[j].fd != listener && pfds[j].fd != sender_fd) {
+			queue_output(&pfds[j], &clients[j], buf, nbytes);
 		}
 	}
+
+	return 0;
 }
 
 // handle every socket that poll() marked as ready
-static void process_connections(int listener, int *fd_count, int *fd_size, struct pollfd **pfds) {
+static void process_connections(int listener, int *fd_count, int *fd_size, struct pollfd **pfds,
+                                struct client **clients) {
 	for (int i = 0; i < *fd_count; i++) {
-		if ((*pfds)[i].revents & (POLLIN | POLLHUP)) {
-			if ((*pfds)[i].fd == listener) {
-				handle_new_connection(listener, fd_count, fd_size, pfds);
-			} else {
-				handle_client_data(listener, fd_count, *pfds, &i);
+		short revents = (*pfds)[i].revents;
+		int status = 0; // -1 means close this client
+
+		if ((*pfds)[i].fd == listener) {
+			if (revents & POLLIN) {
+				handle_new_connection(listener, fd_count, fd_size, pfds, clients);
 			}
+			continue;
+		}
+
+		if (revents & (POLLIN | POLLHUP)) {
+			status = handle_client_data(listener, *fd_count, *pfds, *clients, i);
+		}
+		if (status == 0 && (revents & POLLOUT)) {
+			status = send_output(&(*pfds)[i], &(*clients)[i]);
+		}
+
+		if (status == -1) {
+			remove_client(*pfds, *clients, i, fd_count);
+			// step back so the loop checks the entry that was moved into this slot
+			i--;
 		}
 	}
 }
@@ -228,12 +283,13 @@ int main(void) {
 		exit(1);
 	}
 
-	// start with room for 5 sockets; add_to_pfds() grows the array as needed
+	// start with room for 5 sockets; add_client() grows the arrays as needed
 	int fd_size = 5;
 	int fd_count = 0;
 	struct pollfd *pfds = malloc(sizeof *pfds * fd_size);
+	struct client *clients = malloc(sizeof *clients * fd_size);
 	// changed to exit if malloc() fails because a null pointer would crash the server
-	if (pfds == NULL) {
+	if (pfds == NULL || clients == NULL) {
 		perror("malloc");
 		exit(1);
 	}
@@ -246,6 +302,7 @@ int main(void) {
 	}
 
 	// the listener goes in slot 0 and reports when a client is connecting
+	// clients[0] is never used because slot 0 is not a client
 	pfds[0].fd = listener;
 	pfds[0].events = POLLIN;
 
@@ -261,8 +318,9 @@ int main(void) {
 			exit(1);
 		}
 
-		process_connections(listener, &fd_count, &fd_size, &pfds);
+		process_connections(listener, &fd_count, &fd_size, &pfds, &clients);
 	}
 
 	free(pfds);
+	free(clients);
 }
