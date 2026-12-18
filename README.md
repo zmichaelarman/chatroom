@@ -53,18 +53,19 @@ To get the server host IP, type this command on the machine hosting the server: 
   requests, the server now says what went wrong and stops, instead of crashing or bugging.
 - **`freeaddrinfo()` moved up:** if the server can't start, it now still cleans up after itself,
   instead of only cleaning up when everything goes well.
-- **`static` functions:** I'll be adding a lot more code across several files, so keeping each
-  function private to its own file keeps things tidy and stops the files from getting mixed up.
-- **Ignoring `SIGPIPE`:** if someone disconnects right as a message is being sent to them, the
+- **`static` functions:** I'll be adding a lot more code across several files 
+- **Ignoring `SIGPIPE`:** if someone disconnects right as a message is being sent to them, the 
   server now notes it and keeps going instead of crashing.
+- **Non-blocking sockets and a queue for each person:** if someone stops reading, the server now
+  saves their messages for later and keeps going for everyone else, instead of freezing.
 
-## Known limitations
+## Current limitations
 
 - Everything is plain text. Nothing is encrypted.
 - Long messages can arrive in chunks.
-- One slow client can hold everyone up.
-- It all runs on a single thread.
+- ~~One slow client can hold everyone up.~~
+- Runs on a single thread.
 - IPv4 only.
-- ~~If someone drops out at just the wrong moment, the server can crash.~~
+- ~~If someone drops out at the wrong moment, the server can crash.~~
 
 I plan to fix these as the project grows.
