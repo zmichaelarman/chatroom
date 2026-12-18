@@ -19,11 +19,13 @@
 #include <fcntl.h>
 
 #define PORT "9034"
+#define MAX_OUTPUT_BYTES (1024 * 1024) // unsent bytes a client can fall behind before it is dropped
 
-// bytes still waiting to be sent to one client; clients[i] goes with pfds[i]
+// state for one client; clients[i] goes with pfds[i]
 struct client {
-	char *out;
+	char *out; // bytes still waiting to be sent
 	size_t out_len;
+	int closing; // set to remove the client after the current pass over the arrays
 };
 
 // changed all functions except main to static because they are only used in this file
@@ -127,6 +129,7 @@ static void add_client(struct pollfd **pfds, struct client **clients, int newfd,
 
 	(*clients)[*fd_count].out = NULL;
 	(*clients)[*fd_count].out_len = 0;
+	(*clients)[*fd_count].closing = 0;
 
 	(*fd_count)++;
 }
@@ -174,6 +177,18 @@ static void handle_new_connection(int listener, int *fd_count, int *fd_size, str
 
 // add bytes to a client's queue and ask poll() to report when the socket can take them
 static void queue_output(struct pollfd *pfd, struct client *c, const char *buf, size_t len) {
+	// nothing more goes to a client that is being removed
+	if (c->closing) {
+		return;
+	}
+
+	// drop a client this far behind so it can't use up the server's memory
+	if (c->out_len + len > MAX_OUTPUT_BYTES) {
+		printf("chatd: socket %d dropped: too slow\n", pfd->fd);
+		c->closing = 1;
+		return;
+	}
+
 	char *out = realloc(c->out, c->out_len + len);
 	if (out == NULL) {
 		perror("realloc");
@@ -258,6 +273,10 @@ static void process_connections(int listener, int *fd_count, int *fd_size, struc
 			continue;
 		}
 
+		if ((*clients)[i].closing) {
+			continue; // already marked for removal, so nothing more is read or sent
+		}
+
 		if (revents & (POLLIN | POLLHUP)) {
 			status = handle_client_data(listener, *fd_count, *pfds, *clients, i);
 		}
@@ -266,6 +285,13 @@ static void process_connections(int listener, int *fd_count, int *fd_size, struc
 		}
 
 		if (status == -1) {
+			(*clients)[i].closing = 1;
+		}
+	}
+
+	// remove clients only after the loop above, because removing one moves another into its slot
+	for (int i = 0; i < *fd_count; i++) {
+		if ((*clients)[i].closing) {
 			remove_client(*pfds, *clients, i, fd_count);
 			// step back so the loop checks the entry that was moved into this slot
 			i--;
@@ -302,9 +328,10 @@ int main(void) {
 	}
 
 	// the listener goes in slot 0 and reports when a client is connecting
-	// clients[0] is never used because slot 0 is not a client
 	pfds[0].fd = listener;
 	pfds[0].events = POLLIN;
+	// slot 0 is not a client, so its client entry stays empty
+	memset(&clients[0], 0, sizeof clients[0]);
 
 	fd_count = 1;
 

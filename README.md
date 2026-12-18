@@ -60,6 +60,8 @@ To get the server host IP, type this command on the machine hosting the server: 
   server now notes it and keeps going instead of crashing.
 - **Non-blocking sockets and a queue for each person:** if someone stops reading, the server now
   saves their messages for later and keeps going for everyone else, instead of freezing.
+- **1 MiB cap on each person's queue:** if someone falls too far behind, the server disconnects
+  them, so one stuck connection can't eat up all the memory.
 
 ## Current limitations
 
