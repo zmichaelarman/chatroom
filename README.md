@@ -62,11 +62,13 @@ To get the server host IP, type this command on the machine hosting the server: 
   saves their messages for later and keeps going for everyone else, instead of freezing.
 - **1 MiB cap on each person's queue:** if someone falls too far behind, the server disconnects
   them, so one stuck connection can't eat up all the memory.
+- **Whole lines:** messages are sent only when someone hits Enter, so they never arrive in pieces.
+  Lines over 1024 bytes get the sender disconnected.
 
 ## Current limitations
 
 - Everything is plain text. Nothing is encrypted.
-- Long messages can arrive in chunks.
+- ~~Long messages can arrive in chunks.~~
 - ~~One slow client can hold everyone up.~~
 - Runs on a single thread.
 - IPv4 only.

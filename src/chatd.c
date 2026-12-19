@@ -20,11 +20,14 @@
 
 #define PORT "9034"
 #define MAX_OUTPUT_BYTES (1024 * 1024) // unsent bytes a client can fall behind before it is dropped
+#define MAX_LINE_BYTES 1024            // longest line a client can send, including its '\n'
 
 // state for one client; clients[i] goes with pfds[i]
 struct client {
 	char *out; // bytes still waiting to be sent
 	size_t out_len;
+	char in[MAX_LINE_BYTES]; // received bytes waiting for the rest of their line
+	size_t in_len;
 	int closing; // set to remove the client after the current pass over the arrays
 };
 
@@ -129,6 +132,7 @@ static void add_client(struct pollfd **pfds, struct client **clients, int newfd,
 
 	(*clients)[*fd_count].out = NULL;
 	(*clients)[*fd_count].out_len = 0;
+	(*clients)[*fd_count].in_len = 0;
 	(*clients)[*fd_count].closing = 0;
 
 	(*fd_count)++;
@@ -226,13 +230,34 @@ static int send_output(struct pollfd *pfd, struct client *c) {
 	return 0;
 }
 
-// read from a client and queue it for everyone else; return -1 if the client should be closed
+// queue one line (given without its '\n') for every client except the sender
+static void broadcast_line(int listener, int fd_count, struct pollfd pfds[],
+                           struct client clients[], int sender, char *line, size_t len) {
+	if (len > 0 && line[len - 1] == '\r') {
+		len--; // telnet ends lines with "\r\n"
+	}
+	if (len == 0) {
+		return; // ignore empty lines
+	}
+
+	line[len] = '\n'; // end the line with just '\n', replacing any '\r'
+	printf("chatd: recv from fd %d: %.*s", pfds[sender].fd, (int)len + 1, line);
+
+	for (int j = 0; j < fd_count; j++) {
+		if (j != sender && pfds[j].fd != listener) {
+			queue_output(&pfds[j], &clients[j], line, len + 1);
+		}
+	}
+}
+
+// read from a client and broadcast every complete line; return -1 if the client should be closed
 static int handle_client_data(int listener, int fd_count, struct pollfd pfds[],
                               struct client clients[], int i) {
-	char buf[256];
+	struct client *c = &clients[i];
 	int sender_fd = pfds[i].fd;
 
-	int nbytes = recv(sender_fd, buf, sizeof buf, 0);
+	// read into the space after any unfinished line from last time
+	int nbytes = recv(sender_fd, c->in + c->in_len, MAX_LINE_BYTES - c->in_len, 0);
 
 	if (nbytes == -1 && errno == EAGAIN) {
 		return 0; // nothing to read after all, which is fine on a non-blocking socket
@@ -247,13 +272,23 @@ static int handle_client_data(int listener, int fd_count, struct pollfd pfds[],
 		return -1;
 	}
 
-	printf("chatd: recv from fd %d: %.*s", sender_fd, nbytes, buf);
+	c->in_len += nbytes;
 
-	// queue for every socket except the listener and the sender
-	for (int j = 0; j < fd_count; j++) {
-		if (pfds[j].fd != listener && pfds[j].fd != sender_fd) {
-			queue_output(&pfds[j], &clients[j], buf, nbytes);
-		}
+	char *start = c->in;
+	char *newline;
+	while ((newline = memchr(start, '\n', c->in + c->in_len - start)) != NULL) {
+		broadcast_line(listener, fd_count, pfds, clients, i, start, newline - start);
+		start = newline + 1;
+	}
+
+	// move the unfinished line, if any, to the front for the next recv()
+	c->in_len -= start - c->in;
+	memmove(c->in, start, c->in_len);
+
+	// a full buffer with no '\n' means the line is too long
+	if (c->in_len == MAX_LINE_BYTES) {
+		printf("chatd: socket %d dropped: line too long\n", sender_fd);
+		return -1;
 	}
 
 	return 0;
