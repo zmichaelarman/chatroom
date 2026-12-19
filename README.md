@@ -43,34 +43,34 @@ You can also test this with another machine on the same WiFi by doing: `nc <serv
 To get the server host IP, type this command on the machine hosting the server: `ipconfig getifaddr en0`
 
 `telnet localhost 9034` also works, but macOS doesn't ship telnet anymore
-(`brew install telnet` if you want it).
+(`brew install telnet` if you want it, though i would'nt as nc works better).
 
 ## Improvements
 
 - ~~**`sendall()` instead of `send()`:** when the network is busy, part of a message could get
-  dropped, so the server now keeps sending until the whole message gets through.~~
-  - Not needed anymore: the queue for each person (below) holds onto any part of a message that
-    hasn't gone out yet, so nothing gets cut off.
-- **Checks on `malloc`, `realloc` and `setsockopt`:** if the computer refuses one of these
+  dropped (messages over 256 bytes), so the server now keeps sending until the whole
+  message gets through.~~
+- Not needed anymore: messages don't send in chunks anymore.
+- **Checks on `malloc`, `realloc` and `setsockopt`:** if the computer refuses one of these 
   requests, the server now says what went wrong and stops, instead of crashing or bugging.
-- **`freeaddrinfo()` moved up:** if the server can't start, it now still cleans up after itself,
-  instead of only cleaning up when everything goes well.
-- **`static` functions:** I'll be adding a lot more code across several files 
+- **`freeaddrinfo()` moved up:** if the server can't start, it now still cleans up after itself. 
+- **`static` functions:** I'll be adding a lot more code across several files  
 - **Ignoring `SIGPIPE`:** if someone disconnects right as a message is being sent to them, the 
   server now notes it and keeps going instead of crashing.
-- **Non-blocking sockets and a queue for each person:** if someone stops reading, the server now
-  saves their messages for later and keeps going for everyone else, instead of freezing.
-- **1 MiB cap on each person's queue:** if someone falls too far behind, the server disconnects
-  them, so one stuck connection can't eat up all the memory.
-- **Whole lines:** messages are sent only when someone hits Enter, so they never arrive in pieces.
-  Lines over 1024 bytes get the sender disconnected.
+- **Non-blocking sockets and a queue for each person:** if someone pauses (Ctrl-Z), then they
+  get a queue of unread messages.
+- **1 MiB cap on each person's queue:** To protect server memory, users get kicked if they 
+  pause (Ctrl-Z) too long.
+- **Whole lines:** messages are sent only when someone hits Enter 
+  (server would chunk messages over 256 bytes before), Lines over 1024 bytes 
+  get the sender disconnected (it's easier this way, just don't send long messages).
 
 ## Current limitations
 
 - Everything is plain text. Nothing is encrypted.
 - ~~Long messages can arrive in chunks.~~
-- ~~One slow client can hold everyone up.~~
-- Runs on a single thread.
+- ~~A slow client can hold/freeze server.~~
+- Singlethreaded.
 - IPv4 only.
 - ~~If someone drops out at the wrong moment, the server can crash.~~
 
