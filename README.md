@@ -34,8 +34,9 @@ Open four terminals: one for the server and three for "users".
 
 1. Terminal 1: `./chatd`
 2. Terminals 2 to 4: `nc localhost 9034`
-3. Type something in one of them. It pops up in the other two, but not in your own.
-4. Hit Ctrl-C in one of the clients. The server says it hung up, and everyone else keeps
+3. Once you connect, you are immediately prompted to choose a nickname before you can chat.
+4. Type something in one of them. It pops up in the other two, but not in your own.
+5. Hit Ctrl-C in one of the clients. The server says it hung up, and everyone else keeps
    chatting.
 
 You can also test this with another machine on the same WiFi by doing: `nc <server host IP> 9034`
@@ -48,9 +49,9 @@ To get the server host IP, type this command on the machine hosting the server: 
 ## Improvements
 
 - ~~**`sendall()` instead of `send()`:** when the network is busy, part of a message could get
-  dropped (messages over 256 bytes), so the server now keeps sending until the whole
+  dropped, so the server now keeps sending until the whole
   message gets through.~~
-- Not needed anymore: messages don't send in chunks anymore.
+- Not needed anymore: Clients queue hold on to what didn't get sent.
 - **Checks on `malloc`, `realloc` and `setsockopt`:** if the computer refuses one of these 
   requests, the server now says what went wrong and stops, instead of crashing or bugging.
 - **`freeaddrinfo()` moved up:** if the server can't start, it now still cleans up after itself. 
@@ -64,6 +65,8 @@ To get the server host IP, type this command on the machine hosting the server: 
 - **Whole lines:** messages are sent only when someone hits Enter 
   (server would chunk messages over 256 bytes before), Lines over 1024 bytes 
   get the sender disconnected (it's easier this way, just don't send long messages).
+- **Nicknames:** everyone picks a unique name before they can chat, and each message shows who
+  sent it.
 
 ## Current limitations
 

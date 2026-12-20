@@ -17,10 +17,12 @@
 #include <signal.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ctype.h>
 
 #define PORT "9034"
 #define MAX_OUTPUT_BYTES (1024 * 1024) // unsent bytes a client can fall behind before it is dropped
 #define MAX_LINE_BYTES 1024            // longest line a client can send, including its '\n'
+#define MAX_NICK_LEN 20
 
 // state for one client; clients[i] goes with pfds[i]
 struct client {
@@ -28,7 +30,8 @@ struct client {
 	size_t out_len;
 	char in[MAX_LINE_BYTES]; // received bytes waiting for the rest of their line
 	size_t in_len;
-	int closing; // set to remove the client after the current pass over the arrays
+	char nick[MAX_NICK_LEN + 1]; // empty until the client picks one
+	int closing;                 // set to remove the client after the current pass over the arrays
 };
 
 // changed all functions except main to static because they are only used in this file
@@ -133,6 +136,7 @@ static void add_client(struct pollfd **pfds, struct client **clients, int newfd,
 	(*clients)[*fd_count].out = NULL;
 	(*clients)[*fd_count].out_len = 0;
 	(*clients)[*fd_count].in_len = 0;
+	(*clients)[*fd_count].nick[0] = '\0';
 	(*clients)[*fd_count].closing = 0;
 
 	(*fd_count)++;
@@ -148,6 +152,35 @@ static void remove_client(struct pollfd pfds[], struct client clients[], int i, 
 	clients[i] = clients[*fd_count - 1];
 
 	(*fd_count)--;
+}
+
+// add a string to a client's queue and ask poll() to report when the socket can take it
+static void queue_output(struct pollfd *pfd, struct client *c, const char *text) {
+	size_t len = strlen(text);
+
+	// nothing more goes to a client that is being removed
+	if (c->closing) {
+		return;
+	}
+
+	// drop a client this far behind so it can't use up the server's memory
+	if (c->out_len + len > MAX_OUTPUT_BYTES) {
+		printf("chatd: socket %d dropped: too slow\n", pfd->fd);
+		c->closing = 1;
+		return;
+	}
+
+	char *out = realloc(c->out, c->out_len + len);
+	if (out == NULL) {
+		perror("realloc");
+		exit(1);
+	}
+
+	memcpy(out + c->out_len, text, len);
+	c->out = out;
+	c->out_len += len;
+
+	pfd->events = POLLIN | POLLOUT;
 }
 
 // accept a new client and add it to the poll and client arrays
@@ -177,33 +210,9 @@ static void handle_new_connection(int listener, int *fd_count, int *fd_size, str
 
 	printf("chatd: new connection from %s on socket %d\n",
 	       inet_ntop2(&remoteaddr, remote_ip, sizeof remote_ip), newfd);
-}
 
-// add bytes to a client's queue and ask poll() to report when the socket can take them
-static void queue_output(struct pollfd *pfd, struct client *c, const char *buf, size_t len) {
-	// nothing more goes to a client that is being removed
-	if (c->closing) {
-		return;
-	}
-
-	// drop a client this far behind so it can't use up the server's memory
-	if (c->out_len + len > MAX_OUTPUT_BYTES) {
-		printf("chatd: socket %d dropped: too slow\n", pfd->fd);
-		c->closing = 1;
-		return;
-	}
-
-	char *out = realloc(c->out, c->out_len + len);
-	if (out == NULL) {
-		perror("realloc");
-		exit(1);
-	}
-
-	memcpy(out + c->out_len, buf, len);
-	c->out = out;
-	c->out_len += len;
-
-	pfd->events = POLLIN | POLLOUT;
+	int i = *fd_count - 1; // add_client() put it at the end
+	queue_output(&(*pfds)[i], &(*clients)[i], "* enter a nickname:\n");
 }
 
 // send as much queued data as the socket will take; return -1 if the client should be closed
@@ -230,29 +239,83 @@ static int send_output(struct pollfd *pfd, struct client *c) {
 	return 0;
 }
 
-// queue one line (given without its '\n') for every client except the sender
-static void broadcast_line(int listener, int fd_count, struct pollfd pfds[],
-                           struct client clients[], int sender, char *line, size_t len) {
+// nicknames are 1-20 letters, digits, '_' or '-', so one can never look like a server line
+static int valid_nick(const char *s) {
+	size_t len = strlen(s);
+	if (len == 0 || len > MAX_NICK_LEN) {
+		return 0;
+	}
+
+	for (size_t k = 0; k < len; k++) {
+		// the cast keeps isalnum() defined for bytes above 127
+		if (!isalnum((unsigned char)s[k]) && s[k] != '_' && s[k] != '-') {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int nick_taken(int fd_count, struct client clients[], const char *nick) {
+	for (int j = 0; j < fd_count; j++) {
+		if (strcmp(clients[j].nick, nick) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+// treat a line from a client without a nickname as its choice of nickname
+static void choose_nick(int fd_count, struct pollfd pfds[], struct client clients[], int i,
+                        const char *line) {
+	if (!valid_nick(line)) {
+		queue_output(&pfds[i], &clients[i],
+		             "* nicknames are 1-20 characters: letters, digits, _ or -\n");
+		return;
+	}
+	if (nick_taken(fd_count, clients, line)) {
+		queue_output(&pfds[i], &clients[i], "* that nickname is taken\n");
+		return;
+	}
+
+	strcpy(clients[i].nick, line); // fits because valid_nick() checked the length
+	printf("chatd: socket %d is now %s\n", pfds[i].fd, line);
+
+	char reply[sizeof "* you are now \n" + MAX_NICK_LEN];
+	snprintf(reply, sizeof reply, "* you are now %s\n", line);
+	queue_output(&pfds[i], &clients[i], reply);
+}
+
+// handle one complete line (given without its '\n') from the client at index i
+static void handle_line(int fd_count, struct pollfd pfds[], struct client clients[], int i,
+                        char *line, size_t len) {
 	if (len > 0 && line[len - 1] == '\r') {
 		len--; // telnet ends lines with "\r\n"
 	}
 	if (len == 0) {
 		return; // ignore empty lines
 	}
+	line[len] = '\0'; // make it a C string, replacing the '\r' or '\n'
 
-	line[len] = '\n'; // end the line with just '\n', replacing any '\r'
-	printf("chatd: recv from fd %d: %.*s", pfds[sender].fd, (int)len + 1, line);
+	if (clients[i].nick[0] == '\0') {
+		choose_nick(fd_count, pfds, clients, i, line);
+		return;
+	}
 
+	// "<nick>: <text>\n" plus the '\0'; the text and its '\n' fit in MAX_LINE_BYTES
+	char msg[MAX_NICK_LEN + 2 + MAX_LINE_BYTES + 1];
+	snprintf(msg, sizeof msg, "%s: %s\n", clients[i].nick, line);
+	printf("chatd: %s", msg);
+
+	// only clients with a nickname get chat, which also skips the listener in slot 0
 	for (int j = 0; j < fd_count; j++) {
-		if (j != sender && pfds[j].fd != listener) {
-			queue_output(&pfds[j], &clients[j], line, len + 1);
+		if (j != i && clients[j].nick[0] != '\0') {
+			queue_output(&pfds[j], &clients[j], msg);
 		}
 	}
 }
 
-// read from a client and broadcast every complete line; return -1 if the client should be closed
-static int handle_client_data(int listener, int fd_count, struct pollfd pfds[],
-                              struct client clients[], int i) {
+// read from a client and handle every complete line; return -1 if the client should be closed
+static int handle_client_data(int fd_count, struct pollfd pfds[], struct client clients[], int i) {
 	struct client *c = &clients[i];
 	int sender_fd = pfds[i].fd;
 
@@ -277,7 +340,7 @@ static int handle_client_data(int listener, int fd_count, struct pollfd pfds[],
 	char *start = c->in;
 	char *newline;
 	while ((newline = memchr(start, '\n', c->in + c->in_len - start)) != NULL) {
-		broadcast_line(listener, fd_count, pfds, clients, i, start, newline - start);
+		handle_line(fd_count, pfds, clients, i, start, newline - start);
 		start = newline + 1;
 	}
 
@@ -313,7 +376,7 @@ static void process_connections(int listener, int *fd_count, int *fd_size, struc
 		}
 
 		if (revents & (POLLIN | POLLHUP)) {
-			status = handle_client_data(listener, *fd_count, *pfds, *clients, i);
+			status = handle_client_data(*fd_count, *pfds, *clients, i);
 		}
 		if (status == 0 && (revents & POLLOUT)) {
 			status = send_output(&(*pfds)[i], &(*clients)[i]);
