@@ -183,6 +183,17 @@ static void queue_output(struct pollfd *pfd, struct client *c, const char *text)
 	pfd->events = POLLIN | POLLOUT;
 }
 
+// queue a message for every client with a nickname except the one at index skip
+static void broadcast(int fd_count, struct pollfd pfds[], struct client clients[], int skip,
+                      const char *msg) {
+	// checking for a nickname also skips the listener in slot 0
+	for (int j = 0; j < fd_count; j++) {
+		if (j != skip && clients[j].nick[0] != '\0') {
+			queue_output(&pfds[j], &clients[j], msg);
+		}
+	}
+}
+
 // accept a new client and add it to the poll and client arrays
 static void handle_new_connection(int listener, int *fd_count, int *fd_size, struct pollfd **pfds,
                                   struct client **clients) {
@@ -283,6 +294,10 @@ static void choose_nick(int fd_count, struct pollfd pfds[], struct client client
 	char reply[sizeof "* you are now \n" + MAX_NICK_LEN];
 	snprintf(reply, sizeof reply, "* you are now %s\n", line);
 	queue_output(&pfds[i], &clients[i], reply);
+
+	char notice[sizeof "*  joined\n" + MAX_NICK_LEN]; // the format without %s, plus the nickname
+	snprintf(notice, sizeof notice, "* %s joined\n", line);
+	broadcast(fd_count, pfds, clients, i, notice);
 }
 
 // handle one complete line (given without its '\n') from the client at index i
@@ -305,13 +320,7 @@ static void handle_line(int fd_count, struct pollfd pfds[], struct client client
 	char msg[MAX_NICK_LEN + 2 + MAX_LINE_BYTES + 1];
 	snprintf(msg, sizeof msg, "%s: %s\n", clients[i].nick, line);
 	printf("chatd: %s", msg);
-
-	// only clients with a nickname get chat, which also skips the listener in slot 0
-	for (int j = 0; j < fd_count; j++) {
-		if (j != i && clients[j].nick[0] != '\0') {
-			queue_output(&pfds[j], &clients[j], msg);
-		}
-	}
+	broadcast(fd_count, pfds, clients, i, msg);
 }
 
 // read from a client and handle every complete line; return -1 if the client should be closed
@@ -390,9 +399,16 @@ static void process_connections(int listener, int *fd_count, int *fd_size, struc
 	// remove clients only after the loop above, because removing one moves another into its slot
 	for (int i = 0; i < *fd_count; i++) {
 		if ((*clients)[i].closing) {
+			// tell the others now, because remove_client() moves another client into this slot
+			if ((*clients)[i].nick[0] != '\0') {
+				char notice[sizeof "*  left\n" + MAX_NICK_LEN];
+				snprintf(notice, sizeof notice, "* %s left\n", (*clients)[i].nick);
+				broadcast(*fd_count, *pfds, *clients, i, notice);
+			}
 			remove_client(*pfds, *clients, i, fd_count);
-			// step back so the loop checks the entry that was moved into this slot
-			i--;
+			// start over: the moved entry needs checking, and the notice may have dropped
+			// a client that was too slow at an index already passed
+			i = -1;
 		}
 	}
 }

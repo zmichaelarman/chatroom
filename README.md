@@ -67,6 +67,7 @@ To get the server host IP, type this command on the machine hosting the server: 
   get the sender disconnected (it's easier this way, just don't send long messages).
 - **Nicknames:** everyone picks a unique name before they can chat, and each message shows who
   sent it.
+- **Join and leave notices:** everyone sees when someone joins or leaves.
 
 ## Current limitations
 
