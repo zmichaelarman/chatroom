@@ -275,29 +275,70 @@ static int nick_taken(int fd_count, struct client clients[], const char *nick) {
 	return 0;
 }
 
-// treat a line from a client without a nickname as its choice of nickname
+// set the nickname of the client at index i, from its first line or from /nick
 static void choose_nick(int fd_count, struct pollfd pfds[], struct client clients[], int i,
-                        const char *line) {
-	if (!valid_nick(line)) {
+                        const char *name) {
+	if (!valid_nick(name)) {
 		queue_output(&pfds[i], &clients[i],
 		             "* nicknames are 1-20 characters: letters, digits, _ or -\n");
 		return;
 	}
-	if (nick_taken(fd_count, clients, line)) {
+	if (nick_taken(fd_count, clients, name)) {
 		queue_output(&pfds[i], &clients[i], "* that nickname is taken\n");
 		return;
 	}
 
-	strcpy(clients[i].nick, line); // fits because valid_nick() checked the length
-	printf("chatd: socket %d is now %s\n", pfds[i].fd, line);
+	// build the notice before the old nickname is overwritten
+	// the longer format without %s, plus two nicknames
+	char notice[sizeof "*  is now \n" + 2 * MAX_NICK_LEN];
+	if (clients[i].nick[0] == '\0') {
+		snprintf(notice, sizeof notice, "* %s joined\n", name);
+	} else {
+		snprintf(notice, sizeof notice, "* %s is now %s\n", clients[i].nick, name);
+	}
+
+	strcpy(clients[i].nick, name); // fits because valid_nick() checked the length
+	printf("chatd: socket %d is now %s\n", pfds[i].fd, name);
 
 	char reply[sizeof "* you are now \n" + MAX_NICK_LEN];
-	snprintf(reply, sizeof reply, "* you are now %s\n", line);
+	snprintf(reply, sizeof reply, "* you are now %s\n", name);
 	queue_output(&pfds[i], &clients[i], reply);
-
-	char notice[sizeof "*  joined\n" + MAX_NICK_LEN]; // the format without %s, plus the nickname
-	snprintf(notice, sizeof notice, "* %s joined\n", line);
 	broadcast(fd_count, pfds, clients, i, notice);
+}
+
+// handle a line starting with '/' from a client that has a nickname
+static void handle_command(int fd_count, struct pollfd pfds[], struct client clients[], int i,
+                           char *line) {
+	// split "/command argument" at the first space
+	char *arg = strchr(line, ' ');
+	if (arg != NULL) {
+		*arg++ = '\0';
+	} else {
+		arg = "";
+	}
+
+	if (strcmp(line, "/nick") == 0) {
+		choose_nick(fd_count, pfds, clients, i, arg);
+	} else if (strcmp(line, "/who") == 0) {
+		// queued one piece at a time, because the list has no fixed size
+		queue_output(&pfds[i], &clients[i], "* online:");
+		const char *sep = " ";
+		for (int j = 0; j < fd_count; j++) {
+			if (clients[j].nick[0] != '\0') {
+				queue_output(&pfds[i], &clients[i], sep);
+				queue_output(&pfds[i], &clients[i], clients[j].nick);
+				sep = ", ";
+			}
+		}
+		queue_output(&pfds[i], &clients[i], "\n");
+	} else if (strcmp(line, "/quit") == 0) {
+		printf("chatd: socket %d quit\n", pfds[i].fd);
+		clients[i].closing = 1; // the removal loop sends the leave notice
+	} else {
+		char reply[sizeof "* unknown command: \n" + MAX_LINE_BYTES];
+		snprintf(reply, sizeof reply, "* unknown command: %s\n", line);
+		queue_output(&pfds[i], &clients[i], reply);
+	}
 }
 
 // handle one complete line (given without its '\n') from the client at index i
@@ -313,6 +354,10 @@ static void handle_line(int fd_count, struct pollfd pfds[], struct client client
 
 	if (clients[i].nick[0] == '\0') {
 		choose_nick(fd_count, pfds, clients, i, line);
+		return;
+	}
+	if (line[0] == '/') {
+		handle_command(fd_count, pfds, clients, i, line);
 		return;
 	}
 
@@ -348,7 +393,8 @@ static int handle_client_data(int fd_count, struct pollfd pfds[], struct client 
 
 	char *start = c->in;
 	char *newline;
-	while ((newline = memchr(start, '\n', c->in + c->in_len - start)) != NULL) {
+	// stop early after /quit so no later line gets through
+	while (!c->closing && (newline = memchr(start, '\n', c->in + c->in_len - start)) != NULL) {
 		handle_line(fd_count, pfds, clients, i, start, newline - start);
 		start = newline + 1;
 	}
