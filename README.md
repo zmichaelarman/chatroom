@@ -68,6 +68,10 @@ To get the server host IP, type this command on the machine hosting the server: 
 - **Nicknames:** everyone picks a unique name before they can chat, and each message shows who
   sent it.
 - **Join and leave notices:** everyone sees when someone joins or leaves.
+- **Commands:** unknown commands and invalid names get an error.
+  - `/nick <name>`: change your nickname
+  - `/who`: list who's online
+  - `/quit`: leave the chat
 
 ## Current limitations
 
