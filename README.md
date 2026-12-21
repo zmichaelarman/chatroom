@@ -5,6 +5,8 @@
 A small chat server in C.
 Whatever one person types shows up for everyone else.
 
+<img src="demo.gif" width="750">
+
 I am working on this project to apply myself in network programming.
 This project is inspired by the project `pollserver.c` from the book I read:
 [Beej's Guide to Network Programming](https://beej.us/guide/bgnet/), with a few small changes
