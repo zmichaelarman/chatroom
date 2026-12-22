@@ -15,18 +15,23 @@
 #include <netdb.h>
 #include <poll.h>
 #include <signal.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <ctype.h>
+#include <openssl/ssl.h>
+#include <openssl/err.h>
 
 #define PORT "9034"
+#define CERT_FILE "cert.pem" // made by "make cert"
+#define KEY_FILE "key.pem"
 #define MAX_OUTPUT_BYTES (1024 * 1024) // unsent bytes a client can fall behind before it is dropped
 #define MAX_LINE_BYTES 1024            // longest line a client can send, including its '\n'
 #define MAX_NICK_LEN 20
 
 // state for one client; clients[i] goes with pfds[i]
 struct client {
-	char *out; // bytes still waiting to be sent
+	SSL *ssl;           // the tls connection on top of the socket
+	int handshake_done; // nothing is read or sent until the tls handshake is done
+	char *out;          // bytes still waiting to be sent
 	size_t out_len;
 	char in[MAX_LINE_BYTES]; // received bytes waiting for the rest of their line
 	size_t in_len;
@@ -122,8 +127,8 @@ static int get_listener_socket(void) {
 }
 
 // add a client to the poll and client arrays, doubling both when they are full
-static void add_client(struct pollfd **pfds, struct client **clients, int newfd, int *fd_count,
-                       int *fd_size) {
+static void add_client(struct pollfd **pfds, struct client **clients, int newfd, SSL *ssl,
+                       int *fd_count, int *fd_size) {
 	if (*fd_count == *fd_size) {
 		*fd_size *= 2;
 		*pfds = realloc(*pfds, sizeof(**pfds) * (*fd_size));
@@ -140,6 +145,8 @@ static void add_client(struct pollfd **pfds, struct client **clients, int newfd,
 	(*pfds)[*fd_count].events = POLLIN; // report when there is data to read
 	(*pfds)[*fd_count].revents = 0;
 
+	(*clients)[*fd_count].ssl = ssl;
+	(*clients)[*fd_count].handshake_done = 0;
 	(*clients)[*fd_count].out = NULL;
 	(*clients)[*fd_count].out_len = 0;
 	(*clients)[*fd_count].in_len = 0;
@@ -151,6 +158,12 @@ static void add_client(struct pollfd **pfds, struct client **clients, int newfd,
 
 // close the client at index i and remove it from both arrays
 static void remove_client(struct pollfd pfds[], struct client clients[], int i, int *fd_count) {
+	// tell the client the connection is ending; on a non-blocking socket this is a best effort
+	if (clients[i].handshake_done) {
+		SSL_shutdown(clients[i].ssl);
+		ERR_clear_error(); // it fails harmlessly if the connection is already broken
+	}
+	SSL_free(clients[i].ssl);
 	close(pfds[i].fd);
 	free(clients[i].out);
 
@@ -202,8 +215,8 @@ static void broadcast(int fd_count, struct pollfd pfds[], struct client clients[
 }
 
 // accept a new client and add it to the poll and client arrays
-static void handle_new_connection(int listener, int *fd_count, int *fd_size, struct pollfd **pfds,
-                                  struct client **clients) {
+static void handle_new_connection(int listener, SSL_CTX *ctx, int *fd_count, int *fd_size,
+                                  struct pollfd **pfds, struct client **clients) {
 	struct sockaddr_storage remoteaddr; // big enough for an ipv4 or ipv6 address
 	socklen_t addrlen;
 	int newfd;
@@ -224,24 +237,64 @@ static void handle_new_connection(int listener, int *fd_count, int *fd_size, str
 		return;
 	}
 
-	add_client(pfds, clients, newfd, fd_count, fd_size);
+	// the handshake happens later in continue_handshake(), as data arrives
+	SSL *ssl = SSL_new(ctx);
+	if (ssl == NULL || SSL_set_fd(ssl, newfd) != 1) {
+		ERR_print_errors_fp(stderr);
+		SSL_free(ssl);
+		close(newfd);
+		return;
+	}
+	SSL_set_accept_state(ssl);
+
+	add_client(pfds, clients, newfd, ssl, fd_count, fd_size);
 
 	printf("chatd: new connection from %s on socket %d\n",
 	       inet_ntop2(&remoteaddr, remote_ip, sizeof remote_ip), newfd);
+}
 
-	int i = *fd_count - 1; // add_client() put it at the end
-	queue_output(&(*pfds)[i], &(*clients)[i], "* enter a nickname:\n");
+// move the tls handshake forward; once it is done, ask for a nickname
+// return -1 if the client should be closed
+static int continue_handshake(struct pollfd *pfd, struct client *c) {
+	int ret = SSL_do_handshake(c->ssl);
+
+	if (ret == 1) {
+		printf("chatd: socket %d is using %s with %s\n", pfd->fd, SSL_get_version(c->ssl),
+		       SSL_get_cipher(c->ssl));
+		c->handshake_done = 1;
+		pfd->events = POLLIN;
+		queue_output(pfd, c, "* enter a nickname:\n");
+		return 0;
+	}
+
+	// wait for whatever the handshake needs next; asking for only that keeps poll() from spinning
+	int err = SSL_get_error(c->ssl, ret);
+	if (err == SSL_ERROR_WANT_READ) {
+		pfd->events = POLLIN;
+		return 0;
+	}
+	if (err == SSL_ERROR_WANT_WRITE) {
+		pfd->events = POLLOUT;
+		return 0;
+	}
+
+	printf("chatd: socket %d dropped: tls handshake failed\n", pfd->fd);
+	ERR_print_errors_fp(stderr);
+	return -1;
 }
 
 // send as much queued data as the socket will take; return -1 if the client should be closed
 static int send_output(struct pollfd *pfd, struct client *c) {
-	ssize_t n = send(pfd->fd, c->out, c->out_len, 0);
+	// partial write mode (set in main) lets this send part of the queue, like send()
+	int n = SSL_write(c->ssl, c->out, (int)c->out_len);
 
-	if (n == -1) {
-		if (errno == EAGAIN) {
+	if (n <= 0) {
+		int err = SSL_get_error(c->ssl, n);
+		if (err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ) {
 			return 0; // the socket is full again, so wait for the next POLLOUT
 		}
-		perror("send");
+		printf("chatd: socket %d dropped: tls write failed\n", pfd->fd);
+		ERR_print_errors_fp(stderr);
 		return -1;
 	}
 
@@ -380,55 +433,60 @@ static int handle_client_data(int fd_count, struct pollfd pfds[], struct client 
 	struct client *c = &clients[i];
 	int sender_fd = pfds[i].fd;
 
-	// read into the space after any unfinished line from last time
-	int nbytes = recv(sender_fd, c->in + c->in_len, MAX_LINE_BYTES - c->in_len, 0);
+	// openssl reads a whole record (up to 16 KB) at once, but this takes at most 1 KB, so keep
+	// reading while openssl holds bytes that poll() can't see
+	do {
+		// read into the space after any unfinished line from last time
+		int nbytes = SSL_read(c->ssl, c->in + c->in_len, MAX_LINE_BYTES - c->in_len);
 
-	if (nbytes == -1 && errno == EAGAIN) {
-		return 0; // nothing to read after all, which is fine on a non-blocking socket
-	}
-
-	if (nbytes <= 0) { // error or the client closed the connection
-		if (nbytes == 0) {
-			printf("chatd: socket %d hung up\n", sender_fd);
-		} else {
-			perror("recv");
+		if (nbytes <= 0) {
+			int err = SSL_get_error(c->ssl, nbytes);
+			if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+				return 0; // no complete record yet, which is fine on a non-blocking socket
+			}
+			if (err == SSL_ERROR_ZERO_RETURN) {
+				printf("chatd: socket %d hung up\n", sender_fd);
+			} else {
+				printf("chatd: socket %d dropped: tls read failed\n", sender_fd);
+				ERR_print_errors_fp(stderr);
+			}
+			return -1;
 		}
-		return -1;
-	}
 
-	c->in_len += nbytes;
+		c->in_len += nbytes;
 
-	char *start = c->in;
-	char *newline;
-	// stop early after /quit so no later line gets through
-	while (!c->closing && (newline = memchr(start, '\n', c->in + c->in_len - start)) != NULL) {
-		handle_line(fd_count, pfds, clients, i, start, newline - start);
-		start = newline + 1;
-	}
+		char *start = c->in;
+		char *newline;
+		// stop early after /quit so no later line gets through
+		while (!c->closing && (newline = memchr(start, '\n', c->in + c->in_len - start)) != NULL) {
+			handle_line(fd_count, pfds, clients, i, start, newline - start);
+			start = newline + 1;
+		}
 
-	// move the unfinished line, if any, to the front for the next recv()
-	c->in_len -= start - c->in;
-	memmove(c->in, start, c->in_len);
+		// move the unfinished line, if any, to the front for the next read
+		c->in_len -= start - c->in;
+		memmove(c->in, start, c->in_len);
 
-	// a full buffer with no '\n' means the line is too long
-	if (c->in_len == MAX_LINE_BYTES) {
-		printf("chatd: socket %d dropped: line too long\n", sender_fd);
-		return -1;
-	}
+		// a full buffer with no '\n' means the line is too long
+		if (c->in_len == MAX_LINE_BYTES) {
+			printf("chatd: socket %d dropped: line too long\n", sender_fd);
+			return -1;
+		}
+	} while (!c->closing && SSL_has_pending(c->ssl));
 
 	return 0;
 }
 
 // handle every socket that poll() marked as ready
-static void process_connections(int listener, int *fd_count, int *fd_size, struct pollfd **pfds,
-                                struct client **clients) {
+static void process_connections(int listener, SSL_CTX *ctx, int *fd_count, int *fd_size,
+                                struct pollfd **pfds, struct client **clients) {
 	for (int i = 0; i < *fd_count; i++) {
 		short revents = (*pfds)[i].revents;
 		int status = 0; // -1 means close this client
 
 		if ((*pfds)[i].fd == listener) {
 			if (revents & POLLIN) {
-				handle_new_connection(listener, fd_count, fd_size, pfds, clients);
+				handle_new_connection(listener, ctx, fd_count, fd_size, pfds, clients);
 			}
 			continue;
 		}
@@ -437,11 +495,17 @@ static void process_connections(int listener, int *fd_count, int *fd_size, struc
 			continue; // already marked for removal, so nothing more is read or sent
 		}
 
-		if (revents & (POLLIN | POLLHUP)) {
-			status = handle_client_data(*fd_count, *pfds, *clients, i);
-		}
-		if (status == 0 && (revents & POLLOUT)) {
-			status = send_output(&(*pfds)[i], &(*clients)[i]);
+		if (!(*clients)[i].handshake_done) {
+			if (revents != 0) {
+				status = continue_handshake(&(*pfds)[i], &(*clients)[i]);
+			}
+		} else {
+			if (revents & (POLLIN | POLLHUP)) {
+				status = handle_client_data(*fd_count, *pfds, *clients, i);
+			}
+			if (status == 0 && (revents & POLLOUT)) {
+				status = send_output(&(*pfds)[i], &(*clients)[i]);
+			}
 		}
 
 		if (status == -1) {
@@ -487,6 +551,21 @@ int main(void) {
 		exit(1);
 	}
 
+	// one tls setup shared by every client
+	SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+	if (ctx == NULL || SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1 ||
+	    SSL_CTX_use_certificate_chain_file(ctx, CERT_FILE) != 1 ||
+	    SSL_CTX_use_PrivateKey_file(ctx, KEY_FILE, SSL_FILETYPE_PEM) != 1) {
+		ERR_print_errors_fp(stderr);
+		fprintf(stderr, "chatd: can't set up tls with %s and %s (make cert)\n", CERT_FILE,
+		        KEY_FILE);
+		exit(1);
+	}
+	// treat a client closing without a tls goodbye (like ctrl-c) as a normal hang-up
+	SSL_CTX_set_options(ctx, SSL_OP_IGNORE_UNEXPECTED_EOF);
+	// let SSL_write() send part of the queue, and allow the queue to move between calls
+	SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+
 	listener = get_listener_socket();
 
 	if (listener == -1) {
@@ -512,9 +591,10 @@ int main(void) {
 			exit(1);
 		}
 
-		process_connections(listener, &fd_count, &fd_size, &pfds, &clients);
+		process_connections(listener, ctx, &fd_count, &fd_size, &pfds, &clients);
 	}
 
+	SSL_CTX_free(ctx);
 	free(pfds);
 	free(clients);
 }
