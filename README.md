@@ -1,8 +1,6 @@
 # chatroom
 
-*not encrypted; working on TLS*
-
-A small chat server in C.
+A small encrypted chat server in C.
 Whatever one person types shows up for everyone else.
 
 <img src="demo.gif" width="750">
@@ -10,17 +8,25 @@ Whatever one person types shows up for everyone else.
 I am working on this project to apply myself in network programming.
 This project is inspired by the project `pollserver.c` from the book I read:
 [Beej's Guide to Network Programming](https://beej.us/guide/bgnet/), with a few small changes
-(listed below). I'll be building on it from here to turn it into my own encrypted group chat.
+(listed below). I've been building on it to turn it into my own encrypted group chat.
 
 ## Install
 
-You need a C compiler and `make`. Linux or macOS both work.
+You need a C compiler, `make` and OpenSSL. Linux or macOS both work.
+
+```sh
+brew install openssl            # macOS
+sudo apt install libssl-dev     # Debian/Ubuntu
+```
 
 ```sh
 git clone https://github.com/zmichaelarman/chatroom
 cd chatroom
 make
+make cert     # only once: makes cert.pem and key.pem
 ```
+
+`key.pem` is the server's private key. Don't share it.
 
 The Makefile uses `gcc-16`. To use a different compiler, edit the Makefile or do this:
 
@@ -35,18 +41,18 @@ make CC=gcc     # or CC=clang
 Open four terminals: one for the server and three for "users".
 
 1. Terminal 1: `./chatd`
-2. Terminals 2 to 4: `nc localhost 9034`
+2. Terminals 2 to 4: `openssl s_client -quiet -connect localhost:9034`
 3. Once you connect, you are immediately prompted to choose a nickname before you can chat.
 4. Type something in one of them. It pops up in the other two, but not in your own.
 5. Hit Ctrl-C in one of the clients. The server says it hung up, and everyone else keeps
    chatting.
 
-You can also test this with another machine on the same WiFi by doing: `nc <server host IP> 9034`
+You can also test this with another machine on the same WiFi by doing:
+`openssl s_client -quiet -connect <server host IP>:9034`
 
 To get the server host IP, type this command on the machine hosting the server: `ipconfig getifaddr en0`
 
-`telnet localhost 9034` also works, but macOS doesn't ship telnet anymore
-(`brew install telnet` if you want it, though I wouldn't as nc works better).
+Plain `nc` gets disconnected, since it doesn't speak TLS.
 
 ## Fixes for Beej's code
 
@@ -77,10 +83,15 @@ To get the server host IP, type this command on the machine hosting the server: 
   - `/nick <name>`: change your nickname
   - `/who`: list who's online
   - `/quit`: leave the chat
+- **TLS encryption:** everything between the clients and the server is encrypted (TLS 1.3).
+  Plain-text clients get disconnected.
 
 ## Current limitations
 
-- Everything is plain text. Nothing is encrypted.
+- The certificate is self-signed, so clients can't check who the server is without a copy of
+  `cert.pem`.
+- It's not end-to-end: the server can read every message.
+- ~~Everything is plain text. Nothing is encrypted.~~
 - ~~Long messages can arrive in chunks.~~
 - ~~A slow client can hold/freeze server.~~
 - ~~IPv4 only.~~
