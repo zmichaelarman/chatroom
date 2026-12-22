@@ -1,6 +1,6 @@
 # chatroom
 
-*currently the server is NOT encrypted but I should be finished doing so very soon*
+*not encrypted; working on TLS*
 
 A small chat server in C.
 Whatever one person types shows up for everyone else.
@@ -22,13 +22,13 @@ cd chatroom
 make
 ```
 
-The Makefile uses `gcc-16`. to use a different compiler, edit the Makefile or do this:
+The Makefile uses `gcc-16`. To use a different compiler, edit the Makefile or do this:
 
 ```sh
 make CC=gcc     # or CC=clang
 ```
 
-`make clean` to delete exec 
+`make clean` deletes the executable.
 
 ## Try it yourself
 
@@ -46,14 +46,14 @@ You can also test this with another machine on the same WiFi by doing: `nc <serv
 To get the server host IP, type this command on the machine hosting the server: `ipconfig getifaddr en0`
 
 `telnet localhost 9034` also works, but macOS doesn't ship telnet anymore
-(`brew install telnet` if you want it, though i would'nt as nc works better).
+(`brew install telnet` if you want it, though I wouldn't as nc works better).
 
-## Improvements
+## Fixes for Beej's code
 
 - ~~**`sendall()` instead of `send()`:** when the network is busy, part of a message could get
   dropped, so the server now keeps sending until the whole
   message gets through.~~
-- Not needed anymore: Clients queue hold on to what didn't get sent.
+- Not needed anymore: each client's queue holds on to what didn't get sent.
 - **Checks on `malloc`, `realloc` and `setsockopt`:** if the computer refuses one of these 
   requests, the server now says what went wrong and stops, instead of crashing or bugging.
 - **`freeaddrinfo()` moved up:** if the server can't start, it now still cleans up after itself. 
@@ -65,8 +65,11 @@ To get the server host IP, type this command on the machine hosting the server: 
 - **1 MiB cap on each person's queue:** To protect server memory, users get kicked if they 
   pause (Ctrl-Z) too long.
 - **Whole lines:** messages are sent only when someone hits Enter 
-  (server would chunk messages over 256 bytes before), Lines over 1024 bytes 
+  (server would chunk messages over 256 bytes before). Lines over 1024 bytes 
   get the sender disconnected (it's easier this way, just don't send long messages).
+
+## Improvements
+
 - **Nicknames:** everyone picks a unique name before they can chat, and each message shows who
   sent it.
 - **Join and leave notices:** everyone sees when someone joins or leaves.
@@ -80,7 +83,6 @@ To get the server host IP, type this command on the machine hosting the server: 
 - Everything is plain text. Nothing is encrypted.
 - ~~Long messages can arrive in chunks.~~
 - ~~A slow client can hold/freeze server.~~
-- Singlethreaded.
 - IPv4 only.
 - ~~If someone drops out at the wrong moment, the server can crash.~~
 
