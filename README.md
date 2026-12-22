@@ -83,7 +83,7 @@ To get the server host IP, type this command on the machine hosting the server: 
 - Everything is plain text. Nothing is encrypted.
 - ~~Long messages can arrive in chunks.~~
 - ~~A slow client can hold/freeze server.~~
-- IPv4 only.
+- ~~IPv4 only.~~
 - ~~If someone drops out at the wrong moment, the server can crash.~~
 
 I plan to fix these as the project grows.

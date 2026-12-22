@@ -63,13 +63,14 @@ static const char *inet_ntop2(void *addr, char *buf, size_t size) {
 static int get_listener_socket(void) {
 	int listener;
 	int yes = 1; // value that turns on the setsockopt() option
+	int no = 0;  // value that turns it off
 	int rv;
 
 	struct addrinfo hints, *ai, *p;
 
 	// look up the local address to bind to
 	memset(&hints, 0, sizeof hints);
-	hints.ai_family = AF_INET;
+	hints.ai_family = AF_INET6; // ipv6, which also takes ipv4 clients (see IPV6_V6ONLY below)
 	hints.ai_socktype = SOCK_STREAM;
 	hints.ai_flags = AI_PASSIVE;
 	if ((rv = getaddrinfo(NULL, PORT, &hints, &ai)) != 0) {
@@ -87,6 +88,12 @@ static int get_listener_socket(void) {
 		// let the server restart right away without "address already in use"
 		// changed to check setsockopt() because a failure would silently break fast restarts
 		if (setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(int)) == -1) {
+			perror("setsockopt");
+			exit(1);
+		}
+
+		// accept ipv4 clients on this ipv6 socket too
+		if (setsockopt(listener, IPPROTO_IPV6, IPV6_V6ONLY, &no, sizeof no) == -1) {
 			perror("setsockopt");
 			exit(1);
 		}
